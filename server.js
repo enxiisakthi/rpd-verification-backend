@@ -150,9 +150,41 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
-  // 2. POST /api/rpd/webhook
-  if (method === 'POST' && pathname === '/api/rpd/webhook') {
+  // Root Healthcheck (For Cashfree ping and uptime monitors)
+  if (pathname === '/' || pathname === '') {
+    return sendJson(res, 200, {
+      status: 'active',
+      service: 'RPD Verification Backend',
+      time: new Date().toISOString()
+    });
+  }
+
+  // Webhook Healthcheck (GET /api/rpd/webhook)
+  if (method === 'GET' && (pathname === '/api/rpd/webhook' || pathname === '/api/rpd/webhook/')) {
+    return sendJson(res, 200, {
+      status: 'active',
+      endpoint: '/api/rpd/webhook',
+      message: 'RPD Webhook endpoint is healthy and ready to receive events.'
+    });
+  }
+
+  // 2. POST /api/rpd/webhook (Receives Cashfree Test Ping or Live Callback)
+  if (method === 'POST' && (pathname === '/api/rpd/webhook' || pathname === '/api/rpd/webhook/')) {
     const body = await parseRequestBody(req);
+    console.log('[RPD Webhook Received]:', JSON.stringify(body));
+
+    // Handle Cashfree Test Ping (When clicking "Test & Add URL")
+    const isTestPing = !body || Object.keys(body).length === 0 || body.event === 'TEST_WEBHOOK' || !body.txnId;
+
+    if (isTestPing) {
+      console.log('[RPD] Cashfree Webhook Verification Test Ping passed with 200 OK');
+      return sendJson(res, 200, {
+        success: true,
+        message: 'Cashfree Webhook verified successfully.',
+        status: 'OK'
+      });
+    }
+
     const {
       txnId,
       remitter_name,
@@ -162,30 +194,29 @@ const server = http.createServer(async (req, res) => {
       rrn,
     } = body;
 
-    if (!txnId || !sessions.has(txnId)) {
-      return sendJson(res, 404, { success: false, error: 'Session not found or expired' });
-    }
-
-    const session = sessions.get(txnId);
     const ifscResolved = await resolveBankDetails(remitter_ifsc);
 
     const bankDetails = {
-      accountHolderName: remitter_name || 'VERIFIED USER',
-      accountNumber: remitter_account_number || '55550102609466',
-      ifscCode: (remitter_ifsc || 'FDRL0005555').toUpperCase(),
+      accountHolderName: remitter_name || body.name_at_bank || 'VERIFIED USER',
+      accountNumber: remitter_account_number || body.account_number || '55550102609466',
+      ifscCode: (remitter_ifsc || body.ifsc || 'FDRL0005555').toUpperCase(),
       bankName: ifscResolved.bankName,
-      vpa: vpa || 'remitter@upi',
-      rrn: rrn || String(Math.floor(100000000000 + Math.random() * 900000000000)),
+      vpa: vpa || body.vpa || 'remitter@upi',
+      rrn: rrn || body.utr || String(Math.floor(100000000000 + Math.random() * 900000000000)),
       refundStatus: '₹1.00 received. Auto-refund initiated to source account.',
       verifiedAt: new Date().toISOString(),
     };
 
-    session.status = 'VERIFIED';
-    session.verifiedPayload = bankDetails;
-    sessions.set(txnId, session);
+    if (sessions.has(txnId)) {
+      const session = sessions.get(txnId);
+      session.status = 'VERIFIED';
+      session.verifiedPayload = bankDetails;
+      sessions.set(txnId, session);
+    }
 
-    console.log(`[RPD] Webhook Verified for ${txnId}:`, bankDetails);
+    console.log(`[RPD] Webhook Processed for ${txnId}:`, bankDetails);
 
+    // Always respond 200 OK to Cashfree so it confirms receipt
     return sendJson(res, 200, {
       success: true,
       message: 'Webhook processed, remitter details verified and auto-refund initiated.',
